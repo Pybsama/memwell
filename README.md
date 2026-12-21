@@ -139,8 +139,9 @@ Limits to know about:
 - One server process per data directory. Writes are serialised per collection.
 - The vector index is saved after every write, which is fine for thousands of memories per
   call but not tuned for bulk loads of millions.
-- Filtered vector search over-fetches 10x `k` and filters afterwards, so very selective
-  filters can return fewer than `k` results. Keyword search filters inside SQL.
+- Filtered vector search over-fetches 10x `k` and widens (doubling up to the whole index) if
+  fewer than `k` results survive, so very selective filters still return matches at the cost of
+  extra work on large collections. Keyword search filters inside SQL.
 
 ## Development
 

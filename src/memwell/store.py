@@ -281,26 +281,51 @@ class Collection:
     def _vector_hits(
         self, vector: np.ndarray, k: int, filters: dict[str, Any]
     ) -> list[tuple[int, float]]:
-        if len(self._index) == 0:
+        total = len(self._index)
+        if total == 0 or k <= 0:
             return []
-        # With a filter, over-fetch so enough candidates survive it.
-        fetch = min(len(self._index), k * 10 if filters else k)
-        matches = self._index.search(vector, fetch)
-        hits = [(int(key), 1.0 - float(dist)) for key, dist in zip(matches.keys, matches.distances)]
-        if filters:
-            allowed = self._allowed([h[0] for h in hits], filters)
-            hits = [h for h in hits if h[0] in allowed]
-        return hits[:k]
+        if not filters:
+            matches = self._index.search(vector, min(total, k))
+            return [
+                (int(key), 1.0 - float(dist)) for key, dist in zip(matches.keys, matches.distances)
+            ][:k]
+
+        # With a filter, over-fetch and widen until enough candidates survive or
+        # the whole index has been searched.
+        fetch = min(total, k * 10)
+        checked: set[int] = set()
+        allowed: set[int] = set()
+        while True:
+            matches = self._index.search(vector, fetch, exact=fetch >= total)
+            keys = [int(key) for key in matches.keys]
+            new_ids = [key for key in keys if key not in checked]
+            if new_ids:
+                allowed.update(self._allowed(new_ids, filters))
+                checked.update(new_ids)
+            hits = [
+                (key, 1.0 - float(dist))
+                for key, dist in zip(keys, matches.distances)
+                if key in allowed
+            ]
+            if len(hits) >= k or fetch >= total:
+                return hits[:k]
+            fetch = min(total, fetch * 2)
 
     def _allowed(self, ids: list[int], filters: dict[str, Any]) -> set[int]:
         if not ids:
             return set()
         where, params = self._filter_sql(filters)
-        marks = ",".join("?" * len(ids))
-        rows = self._db.execute(
-            f"SELECT id FROM memories WHERE id IN ({marks}) AND {where}", [*ids, *params]
-        )
-        return {r[0] for r in rows}
+        result: set[int] = set()
+        # Keep bound parameters below SQLite's variable limit on widened searches.
+        batch_size = max(1, 900 - len(params))
+        for start in range(0, len(ids), batch_size):
+            chunk = ids[start : start + batch_size]
+            marks = ",".join("?" * len(chunk))
+            rows = self._db.execute(
+                f"SELECT id FROM memories WHERE id IN ({marks}) AND {where}", [*chunk, *params]
+            )
+            result.update(r[0] for r in rows)
+        return result
 
     def _keyword_hits(self, query: str, k: int, filters: dict[str, Any]) -> list[tuple[int, float]]:
         match = _fts_query(query)
