@@ -1,3 +1,6 @@
+import math
+
+import numpy as np
 import pytest
 
 from memwell.embeddings import HashEmbedder
@@ -99,3 +102,194 @@ def test_embedder_mismatch_is_refused(tmp_path):
     Store(tmp_path, HashEmbedder(128)).create("m")
     with pytest.raises(Conflict):
         Store(tmp_path, HashEmbedder(64)).get("m")
+
+
+class _CosineEmbedder:
+    """Deterministic 2D embedder mapping 'cos:<value>' to unit vector (value, sqrt(1-value^2))."""
+
+    name = "test-cosine-2"
+
+    @property
+    def dimensions(self) -> int:
+        return 2
+
+    def embed(self, texts: list[str]) -> np.ndarray:
+        rows = []
+        for text in texts:
+            x = float(text.split("cos:", 1)[1].split()[0])
+            rows.append([x, math.sqrt(max(0.0, 1.0 - x * x))])
+        return np.asarray(rows, dtype=np.float32)
+
+
+def test_selective_filter_vector_search_returns_all_matches(store):
+    c = store.create("selective")
+    distractors = [
+        {"text": f"deployment checklist rollout item {i}", "metadata": {"tag": "common"}}
+        for i in range(120)
+    ]
+    targets = [
+        {"text": f"quiet archive note {label}", "metadata": {"tag": "rare"}}
+        for label in ("amber", "birch", "cedar", "dune")
+    ]
+    c.add(distractors)
+    added_targets = c.add(targets)
+    target_ids = {m.id for m in added_targets}
+
+    results = c.search("deployment checklist rollout", k=4, mode="vector", filters={"tag": "rare"})
+    assert {r["id"] for r in results} == target_ids
+    scores = [r["score"] for r in results]
+    assert scores == sorted(scores, reverse=True)
+
+    # Fewer total matches than k: returns all existing matches without looping unboundedly.
+    fewer = c.search("deployment checklist rollout", k=10, mode="vector", filters={"tag": "rare"})
+    assert {r["id"] for r in fewer} == target_ids
+
+    # Zero matching memories: returns empty list cleanly.
+    assert (
+        c.search("deployment checklist rollout", k=5, mode="vector", filters={"tag": "none"}) == []
+    )
+
+
+def test_selective_filter_preserves_vector_ranking_and_caps_at_k(tmp_path):
+    s = Store(tmp_path, _CosineEmbedder())
+    try:
+        c = s.create("ranked")
+        c.add(
+            [
+                {"text": f"cos:0.999 distractor {i}", "metadata": {"group": "noise"}}
+                for i in range(120)
+            ]
+        )
+        target_scores = [0.25, 0.85, 0.10, 0.70, 0.40, 0.55]
+        added = c.add(
+            [
+                {"text": f"cos:{score} target", "metadata": {"group": "keep"}}
+                for score in target_scores
+            ]
+        )
+        expected_order = [m.id for _, m in sorted(zip(target_scores, added), reverse=True)]
+
+        top3 = c.search("cos:1.0 query", k=3, mode="vector", filters={"group": "keep"})
+        assert [r["id"] for r in top3] == expected_order[:3]
+
+        all_six = c.search("cos:1.0 query", k=6, mode="vector", filters={"group": "keep"})
+        assert [r["id"] for r in all_six] == expected_order
+
+        bounded = c.search("cos:1.0 query", k=12, mode="vector", filters={"group": "keep"})
+        assert [r["id"] for r in bounded] == expected_order
+    finally:
+        s.close()
+
+
+def test_selective_filter_hybrid_search_recalls_vector_only_matches(store):
+    c = store.create("hybrid")
+    c.add(
+        [
+            {"text": f"telemetry pipeline alert {i}", "metadata": {"team": "other"}}
+            for i in range(120)
+        ]
+    )
+    targets = c.add(
+        [
+            {"text": f"botanical sketch entry {name}", "metadata": {"team": "target"}}
+            for name in ("fern", "moss", "lichen")
+        ]
+    )
+    results = c.search("telemetry pipeline alert", k=3, mode="hybrid", filters={"team": "target"})
+    assert {r["id"] for r in results} == {m.id for m in targets}
+    assert all("vector" in r["scores"] for r in results)
+
+
+def test_filtered_vector_search_deleted_empty_and_boundary_counts(store):
+    empty = store.create("empty")
+    assert empty.search("anything", k=5, mode="vector", filters={"tag": "x"}) == []
+    assert empty.search("anything", k=5, mode="hybrid", filters={"tag": "x"}) == []
+
+    # total < k boundary
+    small = store.create("small")
+    small_added = small.add(
+        [
+            {"text": "alpha beta", "metadata": {"tag": "no"}},
+            {"text": "gamma delta", "metadata": {"tag": "yes"}},
+        ]
+    )
+    small_res = small.search("alpha beta", k=10, mode="vector", filters={"tag": "yes"})
+    assert [r["id"] for r in small_res] == [small_added[1].id]
+
+    # total == 10 * k boundary
+    boundary = store.create("boundary")
+    boundary.add([{"text": f"alpha beta {i}", "metadata": {"tag": "no"}} for i in range(28)])
+    b_targets = boundary.add(
+        [
+            {"text": "gamma delta one", "metadata": {"tag": "yes"}},
+            {"text": "epsilon zeta two", "metadata": {"tag": "yes"}},
+        ]
+    )
+    b_res = boundary.search("alpha beta", k=3, mode="vector", filters={"tag": "yes"})
+    assert {r["id"] for r in b_res} == {m.id for m in b_targets}
+
+    # Deleted entries are never returned and do not prevent remaining matches from being recalled.
+    c = store.create("deletes")
+    distractors = c.add(
+        [{"text": f"alpha beta {i}", "metadata": {"tag": "no"}} for i in range(100)]
+    )
+    targets = c.add([{"text": f"quiet note {i}", "metadata": {"tag": "yes"}} for i in range(5)])
+    c.delete(ids=[targets[0].id, targets[1].id] + [m.id for m in distractors[:30]])
+    surviving = {m.id for m in targets[2:]}
+
+    after_delete = c.search("alpha beta", k=5, mode="vector", filters={"tag": "yes"})
+    assert {r["id"] for r in after_delete} == surviving
+
+    c.delete(filters={"tag": "yes"})
+    assert c.search("alpha beta", k=5, mode="vector", filters={"tag": "yes"}) == []
+    c.delete(filters={"tag": "no"})
+    assert c.search("alpha beta", k=5, mode="vector", filters={"tag": "yes"}) == []
+
+
+def test_unfiltered_vector_search_keeps_single_fast_path_call(store, monkeypatch):
+    c = store.create("fast")
+    c.add([{"text": f"entry number {i}", "metadata": {"tag": "a"}} for i in range(50)])
+
+    calls: list[tuple[int, bool]] = []
+    real_index = c._index
+
+    class _IndexSpy:
+        def __len__(self) -> int:
+            return len(real_index)
+
+        def search(self, vector, count, **kwargs):
+            calls.append((count, bool(kwargs.get("exact", False))))
+            return real_index.search(vector, count, **kwargs)
+
+    c._index = _IndexSpy()
+    monkeypatch.setattr(
+        c, "_allowed", lambda *args, **kwargs: pytest.fail("_allowed called without filters")
+    )
+
+    results = c.search("entry number 10", k=3, mode="vector")
+    assert len(results) == 3
+    assert calls == [(3, False)]
+
+
+def test_selective_filter_widening_past_sqlite_variable_batch(tmp_path):
+    s = Store(tmp_path, HashEmbedder(32))
+    try:
+        c = s.create("large")
+        c.add(
+            [
+                {"text": f"common search query token {i}", "metadata": {"tag": "common"}}
+                for i in range(1000)
+            ]
+        )
+        needles = c.add(
+            [
+                {"text": "rare quartz mineral", "metadata": {"tag": "needle"}},
+                {"text": "rare feldspar crystal", "metadata": {"tag": "needle"}},
+            ]
+        )
+        results = c.search(
+            "common search query token", k=2, mode="vector", filters={"tag": "needle"}
+        )
+        assert {r["id"] for r in results} == {m.id for m in needles}
+    finally:
+        s.close()
